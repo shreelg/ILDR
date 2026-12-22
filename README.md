@@ -152,11 +152,4 @@ The timing of grokking can be moved in both directions. This does not yet show t
 - **Holds:** on modular arithmetic at 30% train, ILDR fired before grokking on all 8 seeds.
 - **Does not hold:** a guaranteed lead (40–50% train), or predicting when generalization completes.
 - **Open:** threshold sensitivity, noisy or large-class tasks, the placebo-timing control.
-
-## Reproducing
-
-The notebook is a research record and **does not yet run top to bottom**:
-
-- Experiments call names that are not defined (`mkd`, `ds_mod`, `GrokTF`, `lead_str` and others).
-- The intervention training loop and the timing benchmark are not included.
-- Model weights are initialized before the seed is set, so runs will not repeat exactly.
+fore the seed is set, so runs will not repeat exactly.
