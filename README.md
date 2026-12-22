@@ -1,2 +1,162 @@
+# ILDR: Geometric early detection of grokking
 
-https://doi.org/10.48550/arXiv.2604.20923
+Grokking: a network fits its training set early, then generalizes much later. **Can the representations tell us before validation accuracy does?**
+
+[Paper (arXiv 2604.20923)](https://doi.org/10.48550/arXiv.2604.20923) · [Notebook](ILDR_scripts.ipynb)
+
+## Idea
+
+If a model is about to generalize, held-out inputs of the same class should pull together and different classes should push apart.
+
+```
+ILDR = mean squared distance between class centroids
+       ─────────────────────────────────────────────
+       mean squared distance to own class centroid
+```
+
+It is Fisher's discriminant criterion without the projection: no eigendecomposition, one scalar.
+
+```python
+z = model.get_repr(x)                       # held-out inputs, layer before the head
+groups = [z[y == c] for c in y.unique()]
+groups = [g for g in groups if len(g) > 1]
+mu = torch.stack([g.mean(0) for g in groups])
+intra = torch.stack([((g - m) ** 2).sum(-1).mean() for g, m in zip(groups, mu)]).mean()
+inter = (torch.pdist(mu) ** 2).mean()
+ildr = inter / (intra + 1e-8)
+```
+
+**Flag:** the first step where ILDR exceeds 2.5× its value at step 3000.
+
+## How it was built
+
+1. **Gap.** Weight norm and gradient statistics watch the optimizer or the parameters. Measure the representations instead.
+2. **Metric.** Collapse Fisher's scatter matrices to two scalar averages.
+3. **Guardrail.** Compute on held-out data only, so memorization cannot inflate it.
+4. **Harness.** One training loop logs every signal on the same run, every 100 steps.
+5. **Baselines.** Weight norm (flag below 75% of baseline) and Grokfast's slow-gradient EMA, used passively (below 50%).
+6. **Stress tests.** Seeds, operations, S5, moduli, depth, data fraction.
+7. **Use it.** Early stopping, cost, and optimizer interventions at the flag.
+
+| Choice | Why | Cost |
+|---|---|---|
+| Representations, not weights | Closest to what generalizes | Needs labelled held-out data |
+| Scalar scatter | Cheap, nothing to fit | Ignores direction and class size |
+| Relative threshold | Comparable across runs | Cannot fire before step 3000 |
+| Passive baselines | All signals share one trajectory | Grokfast is not tested as an optimizer |
+
+## Setup
+
+Transformer encoder (1 layer, d=128, 4 heads), input `[a, b, =]`. AdamW, lr 1e-3, weight decay 1.0, batch 512. Modular multiplication, p=97, 30% train, unless noted. **Grok** = first logged step with held-out accuracy above 95%.
+
+## Results
+
+Numbers are as reported in the paper. **Lead = grok step − flag step**; positive means early. WN = weight norm, GF = Grokfast, — = not reported or never fired.
+
+### 1. Seeds
+
+| Seed | Grok | ILDR lead | WN lead | GF lead |
+|---|---|---|---|---|
+| 0 | 5300 | +500 | −200 | +2200 |
+| 1 | 5400 | +1000 | −300 | +2300 |
+| 2 | 5900 | +1300 | −900 | −6500 |
+| 3 | 4700 | +800 | −500 | −5800 |
+| 42 | 5000 | +1000 | −300 | +1900 |
+| 123 | 5200 | +1100 | −400 | −300 |
+| 777 | 5100 | +1200 | −500 | −4400 |
+| 9999 | 4200 | +700 | −500 | −4300 |
+| **Mean ± std** | | **950 ± 250** | −450 ± 200 | −1862 ± 3532 |
+
+### 2. Operations
+
+| Operation | Grok | ILDR lead | WN lead | GF lead |
+|---|---|---|---|---|
+| Add | 4400 | +400 | −700 | −3000 |
+| Multiply | 3900 | +400 | −700 | −3000 |
+| Divide | 9100 | +2900 | −700 | −800 |
+
+A separate baseline-comparison run gave add 4800 / +700 / −500 / −4300; multiply and divide matched.
+
+### 3. Permutation group S5 (2 layers, d=256)
+
+| Grok | ILDR lead | WN lead | GF lead |
+|---|---|---|---|
+| 20200 | +14800 | +12600 | +12500 |
+
+All three signals lead here. ILDR is first by 2200 steps.
+
+### 4–6. Modulus, depth, train fraction
+
+| Setting | Grok | ILDR lead | WN lead | GF lead |
+|---|---|---|---|---|
+| p=43 | 6500 | +1800 | −1000 | — |
+| p=67 | 8500 | +2600 | −600 | — |
+| p=97 | 3900 | +500 | −700 | −5700 |
+| p=113 | 4500 | +800 | −600 | −600 |
+| 1 layer | 5000 | +800 | −500 | −13600 |
+| 2 layers | 3700 | +300 | −800 | −4900 |
+| 4 layers | 3600 | +400 | −600 | −1000 |
+| 20% train | 15800 | +3400 | −1100 | — |
+| 30% train | 3800 | +500 | −700 | −700 |
+| 40% train | 3000 | **−500** | −800 | −700 |
+| 50% train | 3100 | **0** | −2300 | 0 |
+
+The lead vanishes when grokking is fast. At 40–50% it happens near the step-3000 baseline, so the detector has little or no room to fire early.
+
+### 7. After grokking
+
+One run to 30,000 steps: grok 5100, ILDR lead +1300.
+
+| | Before grok | After grok |
+|---|---|---|
+| Coefficient of variation | 121.8% | 61.6% |
+| Variance, after ÷ before | | 1696 |
+
+Relative fluctuation falls. Absolute variance **rises**, because ILDR settles at a much larger value.
+
+### 8. Early stopping (flag + 200 steps)
+
+| Seed | Grok | Stop | Steps saved | Val. accuracy at stop |
+|---|---|---|---|---|
+| 0 | 4800 | 4200 | 600 (12.5%) | 35.2% |
+| 1 | 5200 | 4200 | 1000 (19.2%) | 31.6% |
+| 2 | 5100 | 4600 | 500 (9.8%) | 36.5% |
+| 42 | 5900 | 4100 | 1800 (30.5%) | 7.1% |
+| 123 | 3700 | 3700 | 0 (0%) | 99.3% |
+
+**Not usable as a stopping rule.** Four of five runs stop before the model generalizes.
+
+### 9. Cost
+
+A training step takes 3.31 ms. ILDR at 1,000 samples takes about 82 ms.
+
+| Log every (steps) | 50 | 100 | 200 | 500 | 1000 |
+|---|---|---|---|---|---|
+| Overhead | 82.5% | 41.3% | 20.6% | 8.3% | 4.1% |
+
+### 10. Intervention at the flag (reverted after 500 steps)
+
+| Config | Seed 42 | Seed 0 | Seed 1 | Mean grok |
+|---|---|---|---|---|
+| Baseline | 6400 | 4800 | 5500 | 5567 |
+| LR ×5 | 5200 | 4400 | 5100 | 4900 |
+| Weight decay ×3 | 5600 | 4500 | 4900 | 5000 |
+| Both | 5300 | 4500 | 5200 | 5000 |
+| LR ÷10 | — | 14000 | — | 1 of 3 grokked |
+| Weight decay ÷10 | 15900 | 14400 | 18500 | 16267 |
+
+The timing of grokking can be moved in both directions. This does not yet show the ILDR step is special: there is no control that intervenes at an unrelated step.
+
+## Takeaways
+
+- **Holds:** on modular arithmetic at 30% train, ILDR fired before grokking on all 8 seeds.
+- **Does not hold:** a guaranteed lead (40–50% train), or predicting when generalization completes.
+- **Open:** threshold sensitivity, noisy or large-class tasks, the placebo-timing control.
+
+## Reproducing
+
+The notebook is a research record and **does not yet run top to bottom**:
+
+- Experiments call names that are not defined (`mkd`, `ds_mod`, `GrokTF`, `lead_str` and others).
+- The intervention training loop and the timing benchmark are not included.
+- Model weights are initialized before the seed is set, so runs will not repeat exactly.
