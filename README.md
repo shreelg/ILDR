@@ -30,13 +30,84 @@ ildr = inter / (intra + 1e-8)
 
 ## How it was built
 
-1. **Gap.** Weight norm and gradient statistics watch the optimizer or the parameters. Measure the representations instead.
-2. **Metric.** Collapse Fisher's scatter matrices to two scalar averages.
-3. **Guardrail.** Compute on held-out data only, so memorization cannot inflate it.
-4. **Harness.** One training loop logs every signal on the same run, every 100 steps.
-5. **Baselines.** Weight norm (flag below 75% of baseline) and Grokfast's slow-gradient EMA, used passively (below 50%).
-6. **Stress tests.** Seeds, operations, S5, moduli, depth, data fraction.
-7. **Use it.** Early stopping, cost, and optimizer interventions at the flag.
+The starting gap: weight norm and gradient statistics watch parameters and the optimizer. Generalization should show up in the representations, so measure those.
+
+### Step 1. A task with a known answer
+
+Every input pair is enumerated, labelled, shuffled with a seeded generator and split. Nothing is sampled from outside, so there is no label noise.
+
+```python
+pairs  = [(a, b) for a in range(p) for b in range(p)]    # division skips b = 0
+labels = [(a * b) % p for a, b in pairs]
+idx    = torch.randperm(len(pairs), generator=rng)
+split  = int(len(pairs) * frac)                          # 30% train by default
+```
+
+S5 works the same way: 120 × 120 permutation pairs, labelled by their composition.
+
+### Step 2. A model that exposes its representation
+
+A small transformer reads `[a, b, =]`. The only special requirement is a way to get the vector at `=` before the classifier.
+
+```python
+def get_repr(self, x):                  # x: (batch, 2)
+    x = torch.cat([x, eq_token], 1)     # append "="
+    h = self.token_embed(x) + self.pos_embed(positions)
+    return self.transformer(h)[:, -1]   # vector at "="
+
+def forward(self, x):
+    return self.head(self.get_repr(x))
+```
+
+### Step 3. The metric
+
+Fisher's criterion uses two d × d scatter matrices. ILDR keeps one number from each: centroid spread and within-class spread. It scores up to 1,500 held-out examples and skips classes with fewer than two samples.
+
+### Step 4. One loop, every signal
+
+All detectors read the same training run, so none of them gets a luckier trajectory.
+
+```python
+for step in range(1, steps + 1):
+    loss = F.cross_entropy(model(xb), yb)
+    opt.zero_grad(); loss.backward()
+    update_grad_ema(alpha=0.99)         # Grokfast signal, never fed back
+    opt.step()
+    if step % 100 == 0:
+        log(train_acc, val_acc, ildr, intra, inter,
+            weight_norm, spectral_entropy, grad_ema_norm)
+```
+
+`intra` and `inter` are logged separately to show *why* ILDR moves, not just that it does.
+
+### Step 5. Turn curves into decisions
+
+At step 3000, after early transients, each signal stores a baseline. A flag is the first crossing.
+
+| Signal | Flag when |
+|---|---|
+| ILDR | above 2.5× baseline |
+| Weight norm | below 75% of baseline |
+| Gradient EMA | below 50% of baseline |
+
+Spectral entropy is logged for diagnosis only.
+
+### Step 6. Try to break it
+
+| Question | Experiment |
+|---|---|
+| Is it luck? | 8 seeds |
+| Is it one task? | add, multiply, divide, S5 |
+| Is it one setting? | modulus, depth, train fraction |
+| Is it stable afterwards? | 30,000-step run |
+
+Each experiment is one function: build data, train, record flag steps, save a CSV and plots.
+
+### Step 7. Try to use it
+
+Stop at the flag, measure the overhead, then change learning rate or weight decay at the flag and see whether grokking moves.
+
+### Design choices
 
 | Choice | Why | Cost |
 |---|---|---|
